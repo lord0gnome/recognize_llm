@@ -27,6 +27,7 @@ request_timeout = 180
 IDLE = "idle"            # polling an empty queue
 PROCESSING = "processing"
 WAITING_VISION = "waiting_vision"  # vision backend unreachable, probing until it answers
+WAITING_GPU = "waiting_gpu"        # GPU broker has the card with another tenant: yielding, not an outage
 BACKOFF = "backoff"      # transient Nextcloud/network failure, sleeping before a retry
 
 # A stage running longer than this is reported as stalled. Captioning gets the configured HTTP
@@ -101,7 +102,7 @@ def engine_status(*, counts: dict, throughput: dict, workers_alive: int, concurr
                   now: float | None = None) -> dict:
     """One verdict + the evidence for it.
 
-    health: working | idle | paused | degraded | stalled | stopped
+    health: working | idle | yielding | paused | degraded | stalled | stopped
     include_details=False drops file names/paths and event text (non-admin view).
     """
     now = now or time.time()
@@ -118,6 +119,7 @@ def engine_status(*, counts: dict, throughput: dict, workers_alive: int, concurr
     processing = [s for s in slots if s["state"] == PROCESSING]
     stuck = [s for s in processing if now - s["stage_since"] > stall_limit(s)]
     waiting = [s for s in slots if s["state"] == WAITING_VISION]
+    yielding = [s for s in slots if s["state"] == WAITING_GPU]
     backoff = [s for s in slots if s["state"] == BACKOFF]
 
     if concurrency > 0 and workers_alive == 0:
@@ -129,6 +131,11 @@ def engine_status(*, counts: dict, throughput: dict, workers_alive: int, concurr
                    f"retrying automatically.")
         if include_details and s.get("detail"):
             message += f" ({s['detail']})"
+    elif yielding:
+        s = yielding[0]
+        health = "yielding"
+        message = (f"GPU in use by another tenant for {_fmt_age(now - s['since'])} (GPU broker): "
+                   f"{pending} queued, resuming when the card is handed back to the LLM.")
     elif stuck:
         s = stuck[0]
         health = "stalled"

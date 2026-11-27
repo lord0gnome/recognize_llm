@@ -143,6 +143,7 @@ var CSS = `
 #rlm-dash .engine.h-working  { border-left-color:#51cf66; }
 #rlm-dash .engine.h-idle     { border-left-color:#868e96; }
 #rlm-dash .engine.h-degraded { border-left-color:#fcc419; }
+#rlm-dash .engine.h-yielding { border-left-color:#4dabf7; }
 #rlm-dash .engine.h-paused, #rlm-dash .engine.h-stalled, #rlm-dash .engine.h-stopped,
 #rlm-dash .engine.h-unreachable { border-left-color:#ff6b6b; }
 #rlm-dash .eline { display:flex; align-items:baseline; gap:10px; flex-wrap:wrap; }
@@ -153,6 +154,7 @@ var CSS = `
 #rlm-dash .h-working .epill  { background:rgba(81,207,102,.15); color:#51cf66; }
 #rlm-dash .h-idle .epill     { background:rgba(134,142,150,.15); color:#adb5bd; }
 #rlm-dash .h-degraded .epill { background:rgba(252,196,25,.15); color:#fcc419; }
+#rlm-dash .h-yielding .epill { background:rgba(77,171,247,.15); color:#4dabf7; }
 #rlm-dash .h-paused .epill, #rlm-dash .h-stalled .epill, #rlm-dash .h-stopped .epill,
 #rlm-dash .h-unreachable .epill { background:rgba(255,107,107,.15); color:#ff6b6b; }
 #rlm-dash .emsg { color:#e0e0e0; font-size:0.9rem; min-width:0; overflow-wrap:anywhere; }
@@ -172,6 +174,7 @@ var CSS = `
 #rlm-dash .st-processing { color:#4dabf7; }
 #rlm-dash .st-idle { color:#868e96; }
 #rlm-dash .st-waiting_vision { color:#ff6b6b; }
+#rlm-dash .st-waiting_gpu { color:#4dabf7; }
 #rlm-dash .st-backoff { color:#fcc419; }
 #rlm-dash details.eevents { margin-top:10px; font-size:0.75rem; color:#888; }
 #rlm-dash details.eevents summary { cursor:pointer; user-select:none; }
@@ -695,15 +698,15 @@ function updateStats(s) {
 
 /* ── Engine status (what the backend is doing right now) ─────────────────── */
 var HEALTH_LABEL = {
-  working:'Working', idle:'Idle', paused:'Paused', degraded:'Retrying',
+  working:'Working', idle:'Idle', yielding:'GPU busy', paused:'Paused', degraded:'Retrying',
   stalled:'Stalled', stopped:'Stopped', unreachable:'Unreachable'
 };
 var HEALTH_COLOR = {
-  working:'#51cf66', idle:'#868e96', degraded:'#fcc419',
+  working:'#51cf66', idle:'#868e96', yielding:'#4dabf7', degraded:'#fcc419',
   paused:'#ff6b6b', stalled:'#ff6b6b', stopped:'#ff6b6b', unreachable:'#ff6b6b'
 };
 var STATE_LABEL = {
-  processing:'Processing', idle:'Idle', waiting_vision:'Waiting for model', backoff:'Backing off'
+  processing:'Processing', idle:'Idle', waiting_vision:'Waiting for model', waiting_gpu:'Waiting for GPU', backoff:'Backing off'
 };
 var _eng = null, _engAt = 0;  /* last engine payload + local receipt time, for live ages */
 
@@ -773,8 +776,8 @@ function renderEngineAges() {
     } else if (s.state === 'backoff') {
       what = 'retry in ' + age((s.until || now) - now) + (s.detail ? '  ·  ' + s.detail : '');
       since = s.since;
-    } else if (s.state === 'waiting_vision') {
-      what = s.detail || 'vision model unreachable';
+    } else if (s.state === 'waiting_vision' || s.state === 'waiting_gpu') {
+      what = s.detail || (s.state === 'waiting_gpu' ? 'GPU with another tenant' : 'vision model unreachable');
       since = s.since;
     } else {
       what = 'no work queued';

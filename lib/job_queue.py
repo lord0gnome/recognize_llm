@@ -55,15 +55,25 @@ def _connect() -> sqlite3.Connection:
     return con
 
 
-def _vision_reachable(chat_url: str) -> bool:
-    """True if the vision endpoint answers at the HTTP level (any status counts —
-    a 404/405 on GET still proves the server is up; only transport errors mean down)."""
-    import httpx
-    try:
-        httpx.get(chat_url, timeout=5)
-        return True
-    except httpx.TransportError:
-        return False
+def _vision_reachable(cfg) -> bool:
+    """True once the model is on the GPU and answering. Gate-aware (see vision_client.backend_ready):
+    while the GPU broker has the card with another tenant, the token-logger gate answers 503 and
+    this stays False, without the probe itself waking the broker."""
+    import vision_client
+    return vision_client.backend_ready(cfg)
+
+
+# How often a yielding worker re-checks whether the broker gave the card back to the LLM. The
+# broker's own give-back follows `restore_after_idle_seconds` (90 s) of idle ComfyUI, so a short
+# fixed poll resumes promptly; the probe is one local GET.
+GPU_YIELD_POLL = 15.0
+GPU_YIELD_REASON = ("GPU in use by another tenant (GPU broker) or model loading. The queue yields "
+                    "and resumes when the broker hands the card back to the LLM.")
+
+
+def _has_pending() -> bool:
+    with _connect() as con:
+        return con.execute("SELECT 1 FROM jobs WHERE status='pending' LIMIT 1").fetchone() is not None
 
 
 def _safe_log(nc, msg: str) -> None:
@@ -627,6 +637,13 @@ class Workers:
             # Outer guard: a failure in _claim / _finish / logging must NEVER kill the worker thread,
             # or the (single) worker dies silently and the queue stalls until a container restart.
             try:
+                # Background work never takes the GPU from another tenant: if the broker has given
+                # the card to ComfyUI/the audio studio, wait for its give-back instead of sending a
+                # generation, which would make the token-logger gate ask the broker to evict them.
+                if _has_pending() and self._gpu_busy(nc):
+                    self._outage_reason = GPU_YIELD_REASON
+                    self._wait_for_vision(nc, slot, yielding=True)
+                    continue
                 row = _claim()
                 if row is None:
                     if not idle_marked:
@@ -724,19 +741,39 @@ class Workers:
                 time.sleep(2.0)
             return "fail"
 
-    def _wait_for_vision(self, nc, slot: int = 0) -> None:
-        """Hold this worker while the vision backend is down; cheap probe until it answers."""
-        delay = 15.0
-        activity.set_slot(slot, activity.WAITING_VISION, detail=self._outage_reason[:200])
-        _safe_log(nc, f"recognize_llm: vision backend down — pausing queue ({self._outage_reason})")
+    def _gpu_busy(self, nc) -> bool:
+        """True only when the gate says the card is with another tenant (or the model is loading).
+        A backend that is plain down is not "busy": the job runs, fails with VisionUnavailable and
+        takes the outage path, so a real outage still shows red on the dashboard."""
+        import vision_client
+        try:
+            return vision_client.backend_state(settings_mod.load(nc)) == vision_client.GPU_BUSY
+        except Exception:
+            return False  # can't tell (settings unreadable): let the job run and report the real error
+
+    def _wait_for_vision(self, nc, slot: int = 0, yielding: bool = False) -> None:
+        """Hold this worker while the vision backend is down or the GPU broker has the card elsewhere;
+        cheap gate-aware probe until the model answers. A broker hand-over is routine, so it only
+        shows on the dashboard (no Nextcloud ERROR log) and is polled at a short fixed interval."""
+        delay = GPU_YIELD_POLL if yielding else 15.0
+        activity.set_slot(slot, activity.WAITING_GPU if yielding else activity.WAITING_VISION,
+                          detail=self._outage_reason[:200])
+        if yielding:
+            activity.event("GPU with another tenant (broker): queue yields until it is handed back")
+        else:
+            _safe_log(nc, f"recognize_llm: vision backend down — pausing queue ({self._outage_reason})")
         while not self._stop.is_set():
             if self._stop.wait(delay):
                 return
             try:
                 cfg = settings_mod.load(nc)
-                if _vision_reachable(cfg.chat_url):
-                    _safe_log(nc, "recognize_llm: vision backend reachable again — resuming queue")
+                if _vision_reachable(cfg):
+                    if yielding:
+                        activity.event("GPU back with the LLM: resuming queue")
+                    else:
+                        _safe_log(nc, "recognize_llm: vision backend reachable again — resuming queue")
                     return
             except Exception:
                 pass  # can't even load settings (NC down too?) — keep waiting
-            delay = min(delay * 2, 300.0)
+            if not yielding:
+                delay = min(delay * 2, 300.0)

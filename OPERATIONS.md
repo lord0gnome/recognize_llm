@@ -46,7 +46,18 @@ Nextcloud host (192.168.0.105)                 apoc (192.168.0.143, RTX 4090)
 | App deploy script | apoc | `/home/gnome/infra/recognize-llm/deploy.sh` (kube play `--replace`; secret from `secret.env`) |
 | Queue / face DB | apoc | volume-mounted `/nc_app_recognize_llm_data/recognize_llm_queue.db` — **authoritative** (named persons live here) |
 | Upload webhooks | NC → apoc | `oc_webhook_listeners` rows POST to `http://192.168.0.143:23000/events/webhook` |
-| LLM endpoint | apoc, rootful podman | quadlet `/opt/infra/systemd-containers/llama-cpp/llama-server.container` (service `llama-server.service`) |
+| LLM endpoint | apoc | `llama_url` = the **token-logger GPU gate** `http://192.168.0.143:11434/v1` (`token-logger.service`), in front of Adamant `:5002` (`adamant.service`). Never point it at `:5002` directly: that bypasses the GPU broker (`~/infra/gpu-broker`, `:9797`), so jobs fail whenever the broker lends the card to ComfyUI/the audio studio |
+
+### GPU broker
+
+One RTX 4090 is shared by the LLM, ComfyUI and the YuE audio studio through the GPU broker. While
+another tenant holds the card, the gate answers 503 (it asks the broker for the card only for a
+generation). The queue probes `GET /v1/models` before claiming a job: a 503 means **yield**. The
+worker shows "Waiting for GPU" (dashboard health "GPU busy", blue, no Nextcloud error log), polls
+every 15 s and never sends a generation, so background tagging never evicts a ComfyUI session. The
+broker gives the card back after 90 s of idle ComfyUI. A read timeout while the model is off the
+card requeues the job without burning an attempt. A refused connection or a 502/504 is still a real
+outage (red "Paused").
 | App settings | NC DB (`oc_appconfig_ex`) | shared by any running instance; edit on **Administration settings → Recognize LLM** (page provided by the `recognize_llm_settings` companion app on the NC host) |
 
 ## Deploying new app code

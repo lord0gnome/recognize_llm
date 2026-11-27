@@ -42,6 +42,53 @@ class VisionUnavailable(VisionError):
     """
 
 
+def models_url(chat_url: str) -> str:
+    """The `/models` listing next to a chat-completions URL."""
+    base = chat_url.rstrip("/")
+    if base.endswith("/chat/completions"):
+        base = base[: -len("/chat/completions")]
+    return base + "/models"
+
+
+READY, GPU_BUSY, DOWN = "ready", "gpu_busy", "down"
+
+
+def backend_state(settings: Settings) -> str:
+    """Is the model loaded and answering right now? Never wakes the GPU broker.
+
+    On apoc the LLM sits behind the token-logger GPU gate (:11434). While the GPU broker has
+    given the card to another tenant (ComfyUI, the audio studio) or the model is still loading,
+    the gate answers 503 to everything except generations, and only a generation makes it ask
+    the broker for the card. So this GET on `/models` is the cheap "is it ours?" probe:
+
+    * 503: GPU_BUSY (the gate is holding the fort; a routine hand-over, not an outage)
+    * transport error, 502, 504: DOWN
+    * anything else (200, or 404 from a bare llama.cpp without `/v1/models`, 401): READY
+    """
+    headers = {"Authorization": f"Bearer {settings.api_key}"} if settings.api_key else {}
+    try:
+        r = httpx.get(models_url(settings.chat_url), headers=headers, timeout=5)
+    except httpx.HTTPError:
+        return DOWN
+    if r.status_code == 503:
+        return GPU_BUSY
+    return DOWN if r.status_code in (502, 504) else READY
+
+
+def backend_ready(settings: Settings) -> bool:
+    return backend_state(settings) == READY
+
+
+def _timed_out(settings: Settings, e: Exception, what: str) -> VisionError:
+    """A read timeout is a job failure, unless the gate was holding the request because the GPU
+    broker had the card elsewhere (the gate holds a generation for up to its GPU_WAIT_MAX, longer
+    than request_timeout). Then it is an outage: requeue without burning an attempt."""
+    if not backend_ready(settings):
+        return VisionUnavailable(f"{what} {settings.chat_url} timed out while the model was off "
+                                 f"the GPU (broker hand-over): {e}")
+    return VisionError(f"{what} request to {settings.chat_url} timed out: {e}")
+
+
 def _data_url(image: bytes, mimetype: str) -> str:
     mt = mimetype if (mimetype or "").startswith("image/") else "image/jpeg"
     return f"data:{mt};base64,{base64.b64encode(image).decode('ascii')}"
@@ -113,6 +160,8 @@ def chat_json(settings: Settings, prompt: str, *, max_tokens: int = 3000) -> dic
         raise VisionError(f"Chat request to {settings.chat_url} failed: {e}") from e
     except (httpx.ConnectError, httpx.ConnectTimeout) as e:
         raise VisionUnavailable(f"LLM backend {settings.chat_url} unreachable: {e}") from e
+    except httpx.TimeoutException as e:
+        raise _timed_out(settings, e, "Chat") from e
     except httpx.HTTPError as e:
         raise VisionError(f"Chat request to {settings.chat_url} failed: {e}") from e
 
@@ -171,6 +220,8 @@ class VisionClient:
             # Can't even reach the server — never this job's fault. Read/write timeouts on an
             # established connection stay job failures (a pathological input must burn attempts).
             raise VisionUnavailable(f"Vision backend {self._s.chat_url} unreachable: {e}") from e
+        except httpx.TimeoutException as e:
+            raise _timed_out(self._s, e, "Vision") from e
         except httpx.HTTPError as e:
             raise VisionError(f"Vision request to {self._s.chat_url} failed: {e}") from e
 
